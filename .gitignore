@@ -1,1 +1,8 @@
 **/*.pyc
+build/
+target/
+*.profraw
+*.profdata
+*_cov.txt
+ops_functions.txt
+union_cov.txt

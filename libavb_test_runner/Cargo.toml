@@ -1,0 +1,14 @@
+[package]
+name = "libavb_test_runner"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+libavb_rs = { path = "../libavb_rs" }
+
+[build-dependencies]
+cc = "1.0"
+
+[[test]]
+name = "run_gtest"
+path = "tests/run_gtest.rs"
