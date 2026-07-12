@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = [
+    "libavb_test_runner",
+    "libavb_rs",
+]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[profile.dev]
+panic = "abort"
+
+[profile.test]
+panic = "abort"

@@ -182,14 +182,16 @@ pub(crate) unsafe fn get_descriptors(vbmeta: &VbmetaData) -> DescriptorResult<Ve
     // * the `user_data` param is a valid `DescriptorResult<Vec<Descriptor>>` with no other
     //   concurrent access.
     unsafe {
-        // We can ignore the return value of this function since we use the passed-in `result`
-        // to convey success/failure as well as more detailed error info.
-        avb_descriptor_foreach(
+        if !avb_descriptor_foreach(
             vbmeta.data().as_ptr(),
             vbmeta.data().len(),
             Some(fill_descriptors_vec),
             &mut result as *mut _ as *mut c_void,
-        );
+        ) {
+            if result.is_ok() {
+                result = Err(DescriptorError::InvalidHeader);
+            }
+        }
     }
 
     result
