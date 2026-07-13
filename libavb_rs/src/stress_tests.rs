@@ -3876,8 +3876,9 @@ fn test_slot_verify_extreme_suffix_length() {
         )
     };
 
-    // It should handle the long suffix without buffer overflow and return Ok
-    assert_eq!(res, AvbSlotVerifyResult::Ok);
+    // Match libavb's AVB_PART_NAME_MAX_SIZE contract: "vbmeta" plus the slot
+    // suffix must fit in the fixed 32-byte partition-name buffer.
+    assert_eq!(res, AvbSlotVerifyResult::InvalidMetadata);
     if !out_data.is_null() {
         unsafe { avb_slot_verify_data_free(out_data); }
     }
@@ -5407,7 +5408,7 @@ fn test_descriptor_foreach_validation_errors() {
 
 #[test]
 fn test_descriptor_iterator_validation_failures() {
-    use crate::descriptor::{DescriptorIterator, AvbPropertyDescriptor, AvbHashtreeDescriptor, AvbHashDescriptor, AvbKernelCmdlineDescriptor, AvbChainPartitionDescriptor};
+    use crate::descriptor::{AvbChainPartitionDescriptor, AvbHashDescriptor, AvbHashtreeDescriptor, AvbKernelCmdlineDescriptor, AvbPropertyDescriptor, DescriptorError, DescriptorIterator};
     use crate::descriptor::{AVB_DESCRIPTOR_TAG_PROPERTY, AVB_DESCRIPTOR_TAG_HASHTREE, AVB_DESCRIPTOR_TAG_HASH, AVB_DESCRIPTOR_TAG_KERNEL_CMDLINE, AVB_DESCRIPTOR_TAG_CHAIN_PARTITION};
 
     // 1. Property key/value not NUL-terminated
@@ -5433,7 +5434,10 @@ fn test_descriptor_iterator_validation_failures() {
         // Key not NUL-terminated
         buf[35] = b'x';
         let mut iter = DescriptorIterator::new(&buf);
-        assert_eq!(iter.next().unwrap().unwrap_err(), "Key is not NUL-terminated");
+        assert_eq!(
+            iter.next().unwrap().unwrap_err(),
+            DescriptorError::InvalidDescriptor("Key is not NUL-terminated")
+        );
 
 
     }
@@ -5454,7 +5458,10 @@ fn test_descriptor_iterator_validation_failures() {
             (*tree).root_digest_len = 10u32.to_be();
         }
         let mut iter = DescriptorIterator::new(&buf);
-        assert_eq!(iter.next().unwrap().unwrap_err(), "Hashtree descriptor contents overflow");
+        assert_eq!(
+            iter.next().unwrap().unwrap_err(),
+            DescriptorError::InvalidDescriptor("Hashtree descriptor contents overflow")
+        );
     }
 
     // 3. Hash descriptor contents overflow
@@ -5473,7 +5480,10 @@ fn test_descriptor_iterator_validation_failures() {
             (*hash).digest_len = 10u32.to_be();
         }
         let mut iter = DescriptorIterator::new(&buf);
-        assert_eq!(iter.next().unwrap().unwrap_err(), "Hash descriptor contents overflow");
+        assert_eq!(
+            iter.next().unwrap().unwrap_err(),
+            DescriptorError::InvalidDescriptor("Hash descriptor contents overflow")
+        );
     }
 
     // 4. Kernel cmdline descriptor contents overflow
@@ -5490,7 +5500,10 @@ fn test_descriptor_iterator_validation_failures() {
             (*cmd).kernel_cmdline_length = 20u32.to_be();
         }
         let mut iter = DescriptorIterator::new(&buf);
-        assert_eq!(iter.next().unwrap().unwrap_err(), "Kernel cmdline descriptor contents overflow");
+        assert_eq!(
+            iter.next().unwrap().unwrap_err(),
+            DescriptorError::InvalidDescriptor("Kernel cmdline descriptor contents overflow")
+        );
     }
 
     // 5. Chain partition descriptor contents overflow
@@ -5508,7 +5521,10 @@ fn test_descriptor_iterator_validation_failures() {
             (*chain).public_key_len = 20u32.to_be();
         }
         let mut iter = DescriptorIterator::new(&buf);
-        assert_eq!(iter.next().unwrap().unwrap_err(), "Chain partition descriptor contents overflow");
+        assert_eq!(
+            iter.next().unwrap().unwrap_err(),
+            DescriptorError::InvalidDescriptor("Chain partition descriptor contents overflow")
+        );
     }
 }
 
@@ -7602,8 +7618,6 @@ fn test_slot_verify_cmdline_apply_flags() {
         avb_slot_verify_data_free(out_data);
     }
 }
-
-
 
 
 

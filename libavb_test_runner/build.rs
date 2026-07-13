@@ -12,9 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::env;
+use std::path::PathBuf;
+
 fn main() {
-    let avb_dir = "/usr/local/google/home/zhangkelvin/Downloads/avb";
-    let gtest_dir = "/usr/local/google/home/zhangkelvin/uefi-gbl-mainline/external/googletest";
+    let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    let avb_dir = env::var_os("AVB_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| manifest_dir.parent().unwrap().to_path_buf());
+    let gtest_dir = env::var_os("GTEST_DIR")
+        .map(PathBuf::from)
+        .expect("GTEST_DIR must point to a googletest source tree");
+
+    println!("cargo:rerun-if-env-changed=AVB_DIR");
+    println!("cargo:rerun-if-env-changed=GTEST_DIR");
+    println!("cargo:rustc-env=AVB_SOURCE_DIR={}", avb_dir.display());
 
     // 1. Compile C Reference Implementation Libraries
     // Exclude avb_crc32.c, avb_util.c, and avb_version.c, since they are replaced by our Rust implementation.
@@ -24,12 +36,12 @@ fn main() {
         .define("AVB_COMPILATION", None)
         .define("AVB_AB_I_UNDERSTAND_LIBAVB_AB_IS_DEPRECATED", None)
         .define("AVB_DISABLE_MLDSA", None)
-        .include(avb_dir)
-        .include(format!("{}/libavb/crypto", avb_dir))
+        .include(&avb_dir)
+        .include(avb_dir.join("libavb/crypto"))
         .files([
-            format!("{}/libavb_ab/avb_ab_flow.c", avb_dir),
-            format!("{}/libavb_cert/avb_cert_validate.c", avb_dir),
-            format!("{}/examples/cert/avb_cert_slot_verify.c", avb_dir),
+            avb_dir.join("libavb_ab/avb_ab_flow.c"),
+            avb_dir.join("libavb_cert/avb_cert_validate.c"),
+            avb_dir.join("examples/cert/avb_cert_slot_verify.c"),
         ]);
     c_builder.compile("avb_c");
 
@@ -42,29 +54,29 @@ fn main() {
         .define("AVB_COMPILATION", None)
         .define("AVB_AB_I_UNDERSTAND_LIBAVB_AB_IS_DEPRECATED", None)
         .define("AVB_DISABLE_MLDSA", None)
-        .include(avb_dir)
-        .include(format!("{}/libavb/crypto", avb_dir))
-        .include(format!("{}/test", avb_dir))
+        .include(&avb_dir)
+        .include(avb_dir.join("libavb/crypto"))
+        .include(avb_dir.join("test"))
         .include("stubs")
-        .include(format!("{}/googletest/include", gtest_dir))
-        .include(format!("{}/googlemock/include", gtest_dir))
-        .include(format!("{}/googletest", gtest_dir))
-        .include(format!("{}/googlemock", gtest_dir))
+        .include(gtest_dir.join("googletest/include"))
+        .include(gtest_dir.join("googlemock/include"))
+        .include(gtest_dir.join("googletest"))
+        .include(gtest_dir.join("googlemock"))
         .files([
-            "stubs/stubs.cc".to_string(),
-            format!("{}/googletest/src/gtest-all.cc", gtest_dir),
-            format!("{}/googlemock/src/gmock-all.cc", gtest_dir),
-            format!("{}/test/avb_ab_flow_unittest.cc", avb_dir),
-            format!("{}/test/avb_cert_validate_unittest.cc", avb_dir),
-            format!("{}/test/avb_cert_slot_verify_unittest.cc", avb_dir),
-            format!("{}/test/avb_crypto_ops_unittest.cc", avb_dir),
-            format!("{}/test/avb_slot_verify_unittest.cc", avb_dir),
-            format!("{}/test/avb_unittest_util.cc", avb_dir),
-            format!("{}/test/avb_util_unittest.cc", avb_dir),
-            format!("{}/test/avb_vbmeta_image_unittest.cc", avb_dir),
-            format!("{}/test/avbtool_unittest.cc", avb_dir),
-            format!("{}/test/fake_avb_ops.cc", avb_dir),
-            format!("{}/test/avb_sysdeps_posix_testing.cc", avb_dir),
+            PathBuf::from("stubs/stubs.cc"),
+            gtest_dir.join("googletest/src/gtest-all.cc"),
+            gtest_dir.join("googlemock/src/gmock-all.cc"),
+            avb_dir.join("test/avb_ab_flow_unittest.cc"),
+            avb_dir.join("test/avb_cert_validate_unittest.cc"),
+            avb_dir.join("test/avb_cert_slot_verify_unittest.cc"),
+            avb_dir.join("test/avb_crypto_ops_unittest.cc"),
+            avb_dir.join("test/avb_slot_verify_unittest.cc"),
+            avb_dir.join("test/avb_unittest_util.cc"),
+            avb_dir.join("test/avb_util_unittest.cc"),
+            avb_dir.join("test/avb_vbmeta_image_unittest.cc"),
+            avb_dir.join("test/avbtool_unittest.cc"),
+            avb_dir.join("test/fake_avb_ops.cc"),
+            avb_dir.join("test/avb_sysdeps_posix_testing.cc"),
         ]);
     cpp_builder.cargo_metadata(false);
     cpp_builder.compile("avb_test_cpp");
@@ -73,8 +85,6 @@ fn main() {
     println!("cargo:rustc-link-lib=crypto");
     println!("cargo:rustc-link-lib=stdc++");
     println!("cargo:rustc-link-lib=static:+whole-archive=avb_test_cpp");
-
-
 
     println!("cargo:rustc-link-arg=-Wl,-z,muldefs");
 }

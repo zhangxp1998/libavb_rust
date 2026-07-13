@@ -114,6 +114,12 @@ pub struct DescriptorIterator<'a> {
     data: &'a [u8],
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DescriptorError {
+    InvalidContainer(&'static str),
+    InvalidDescriptor(&'static str),
+}
+
 impl<'a> DescriptorIterator<'a> {
     pub fn new(data: &'a [u8]) -> Self {
         Self { data }
@@ -121,7 +127,7 @@ impl<'a> DescriptorIterator<'a> {
 }
 
 impl<'a> Iterator for DescriptorIterator<'a> {
-    type Item = Result<Descriptor<'a>, &'static str>;
+    type Item = Result<Descriptor<'a>, DescriptorError>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.data.is_empty() {
@@ -130,7 +136,9 @@ impl<'a> Iterator for DescriptorIterator<'a> {
 
         if self.data.len() < core::mem::size_of::<AvbDescriptor>() {
             self.data = &[];
-            return Some(Err("Truncated descriptor header"));
+            return Some(Err(DescriptorError::InvalidContainer(
+                "Truncated descriptor header",
+            )));
         }
 
         let desc_ptr = self.data.as_ptr() as *const AvbDescriptor;
@@ -141,14 +149,20 @@ impl<'a> Iterator for DescriptorIterator<'a> {
 
         if (num_bytes_following & 7) != 0 {
             self.data = &[];
-            return Some(Err("Descriptor size is not divisible by 8"));
+            return Some(Err(DescriptorError::InvalidContainer(
+                "Descriptor size is not divisible by 8",
+            )));
         }
 
-        let total_size = core::mem::size_of::<AvbDescriptor>() + num_bytes_following as usize;
-        if total_size > self.data.len() {
+        let total_size = usize::try_from(num_bytes_following)
+            .ok()
+            .and_then(|size| core::mem::size_of::<AvbDescriptor>().checked_add(size));
+        let Some(total_size) = total_size.filter(|size| *size <= self.data.len()) else {
             self.data = &[];
-            return Some(Err("Descriptor size exceeds remaining data"));
-        }
+            return Some(Err(DescriptorError::InvalidContainer(
+                "Descriptor size exceeds remaining data",
+            )));
+        };
 
         let payload = &self.data[core::mem::size_of::<AvbDescriptor>()..total_size];
         self.data = &self.data[total_size..];
@@ -158,7 +172,9 @@ impl<'a> Iterator for DescriptorIterator<'a> {
                 let header_size = core::mem::size_of::<AvbPropertyDescriptor>();
                 if total_size < header_size {
                     self.data = &[];
-                    return Some(Err("Truncated AvbPropertyDescriptor"));
+                    return Some(Err(DescriptorError::InvalidDescriptor(
+                        "Truncated AvbPropertyDescriptor",
+                    )));
                 }
                 let prop_ptr = desc_ptr as *const AvbPropertyDescriptor;
                 let prop = unsafe { core::ptr::read_unaligned(prop_ptr) };
@@ -170,14 +186,18 @@ impl<'a> Iterator for DescriptorIterator<'a> {
                 let expected_payload = payload_header_size + key_len + 1 + val_len + 1;
                 if payload.len() < expected_payload {
                     self.data = &[];
-                    return Some(Err("Property descriptor key/value overflow"));
+                    return Some(Err(DescriptorError::InvalidDescriptor(
+                        "Property descriptor key/value overflow",
+                    )));
                 }
 
                 let key_start = payload_header_size;
                 let key = &payload[key_start..key_start + key_len];
                 if payload[key_start + key_len] != 0 {
                     self.data = &[];
-                    return Some(Err("Key is not NUL-terminated"));
+                    return Some(Err(DescriptorError::InvalidDescriptor(
+                        "Key is not NUL-terminated",
+                    )));
                 }
 
                 let val_start = key_start + key_len + 1;
@@ -196,7 +216,9 @@ impl<'a> Iterator for DescriptorIterator<'a> {
                 let header_size = core::mem::size_of::<AvbHashtreeDescriptor>();
                 if total_size < header_size {
                     self.data = &[];
-                    return Some(Err("Truncated AvbHashtreeDescriptor"));
+                    return Some(Err(DescriptorError::InvalidDescriptor(
+                        "Truncated AvbHashtreeDescriptor",
+                    )));
                 }
                 let tree_ptr = desc_ptr as *const AvbHashtreeDescriptor;
                 let tree = unsafe { core::ptr::read_unaligned(tree_ptr) };
@@ -209,7 +231,9 @@ impl<'a> Iterator for DescriptorIterator<'a> {
                 let expected_payload = payload_header_size + part_len + salt_len + root_digest_len;
                 if payload.len() < expected_payload {
                     self.data = &[];
-                    return Some(Err("Hashtree descriptor contents overflow"));
+                    return Some(Err(DescriptorError::InvalidDescriptor(
+                        "Hashtree descriptor contents overflow",
+                    )));
                 }
 
                 let part_start = payload_header_size;
@@ -242,7 +266,9 @@ impl<'a> Iterator for DescriptorIterator<'a> {
                 let header_size = core::mem::size_of::<AvbHashDescriptor>();
                 if total_size < header_size {
                     self.data = &[];
-                    return Some(Err("Truncated AvbHashDescriptor"));
+                    return Some(Err(DescriptorError::InvalidDescriptor(
+                        "Truncated AvbHashDescriptor",
+                    )));
                 }
                 let hash_ptr = desc_ptr as *const AvbHashDescriptor;
                 let hash_desc = unsafe { core::ptr::read_unaligned(hash_ptr) };
@@ -255,7 +281,9 @@ impl<'a> Iterator for DescriptorIterator<'a> {
                 let expected_payload = payload_header_size + part_len + salt_len + digest_len;
                 if payload.len() < expected_payload {
                     self.data = &[];
-                    return Some(Err("Hash descriptor contents overflow"));
+                    return Some(Err(DescriptorError::InvalidDescriptor(
+                        "Hash descriptor contents overflow",
+                    )));
                 }
 
                 let part_start = payload_header_size;
@@ -280,7 +308,9 @@ impl<'a> Iterator for DescriptorIterator<'a> {
                 let header_size = core::mem::size_of::<AvbKernelCmdlineDescriptor>();
                 if total_size < header_size {
                     self.data = &[];
-                    return Some(Err("Truncated AvbKernelCmdlineDescriptor"));
+                    return Some(Err(DescriptorError::InvalidDescriptor(
+                        "Truncated AvbKernelCmdlineDescriptor",
+                    )));
                 }
                 let cmd_ptr = desc_ptr as *const AvbKernelCmdlineDescriptor;
                 let cmd = unsafe { core::ptr::read_unaligned(cmd_ptr) };
@@ -289,7 +319,9 @@ impl<'a> Iterator for DescriptorIterator<'a> {
                 let payload_header_size = header_size - core::mem::size_of::<AvbDescriptor>();
                 if payload.len() < payload_header_size + cmd_len {
                     self.data = &[];
-                    return Some(Err("Kernel cmdline descriptor contents overflow"));
+                    return Some(Err(DescriptorError::InvalidDescriptor(
+                        "Kernel cmdline descriptor contents overflow",
+                    )));
                 }
 
                 let cmd_start = payload_header_size;
@@ -307,7 +339,9 @@ impl<'a> Iterator for DescriptorIterator<'a> {
                 let header_size = core::mem::size_of::<AvbChainPartitionDescriptor>();
                 if total_size < header_size {
                     self.data = &[];
-                    return Some(Err("Truncated AvbChainPartitionDescriptor"));
+                    return Some(Err(DescriptorError::InvalidDescriptor(
+                        "Truncated AvbChainPartitionDescriptor",
+                    )));
                 }
                 let chain_ptr = desc_ptr as *const AvbChainPartitionDescriptor;
                 let chain = unsafe { core::ptr::read_unaligned(chain_ptr) };
@@ -318,7 +352,9 @@ impl<'a> Iterator for DescriptorIterator<'a> {
                 let payload_header_size = header_size - core::mem::size_of::<AvbDescriptor>();
                 if payload.len() < payload_header_size + part_len + key_len {
                     self.data = &[];
-                    return Some(Err("Chain partition descriptor contents overflow"));
+                    return Some(Err(DescriptorError::InvalidDescriptor(
+                        "Chain partition descriptor contents overflow",
+                    )));
                 }
 
                 let part_start = payload_header_size;

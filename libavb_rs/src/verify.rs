@@ -21,7 +21,7 @@ use crate::crypto::{AvbDigestType, AvbAlgorithmType, AvbSHA256Ctx, AvbSHA512Ctx}
 
 use crate::vbmeta::{AvbVBMetaVerifyResult, AvbVBMetaImageHeader, AVB_VBMETA_IMAGE_FLAGS_HASHTREE_DISABLED, AVB_VBMETA_IMAGE_FLAGS_VERIFICATION_DISABLED};
 use crate::descriptor::{
-    Descriptor, DescriptorIterator,
+    Descriptor, DescriptorError, DescriptorIterator,
 };
 use crate::footer::AvbFooter;
 use crate::sysdeps::avb_free;
@@ -174,7 +174,7 @@ fn read_persistent_digest(
 ) -> Result<(), AvbSlotVerifyResult> {
     let key = format!("{}{}", AVB_NPV_PERSISTENT_DIGEST_PREFIX, part_name);
     let key_cstr = to_cstr_buf(&key);
-    let key_c = CStr::from_bytes_with_nul(&key_cstr).unwrap();
+    let key_c = CStr::from_bytes_until_nul(&key_cstr).unwrap();
 
     let res = ops.read_persistent_value(key_c, out_digest);
     match res {
@@ -316,7 +316,7 @@ fn load_requested_partitions<'a>(
     for part in requested_partitions {
         let full_partition_name = format!("{}{}", part, ab_suffix);
         let full_partition_name_cstr = to_cstr_buf(&full_partition_name);
-        let full_partition_name_c = CStr::from_bytes_with_nul(&full_partition_name_cstr).unwrap();
+        let full_partition_name_c = CStr::from_bytes_until_nul(&full_partition_name_cstr).unwrap();
 
         let mut image_size = 0u64;
         ops.get_size_of_partition(full_partition_name_c)
@@ -339,16 +339,28 @@ fn load_requested_partitions<'a>(
                 }
                 RawBufferState::Preloaded(data)
             }
-            Err(_) => {
+            Err(IoError::NotImplemented) => {
                 let mut image_buf = try_create_vec_zeroed(image_size_usize)?;
-                ops.read_from_partition(full_partition_name_c, 0, &mut image_buf).map_err(|e| match e {
-                    IoError::Oom => AvbSlotVerifyResult::Oom,
-                    _ => AvbSlotVerifyResult::Io,
-                })?;
+                let num_read = ops
+                    .read_from_partition(full_partition_name_c, 0, &mut image_buf)
+                    .map_err(|e| match e {
+                        IoError::Oom => AvbSlotVerifyResult::Oom,
+                        _ => AvbSlotVerifyResult::Io,
+                    })?;
+                if num_read != image_buf.len() {
+                    crate::avb_error!("Read incorrect number of bytes.\n");
+                    return Err(AvbSlotVerifyResult::Io);
+                }
                 RawBufferState::Owned(image_buf)
             }
+            Err(IoError::Oom) => return Err(AvbSlotVerifyResult::Oom),
+            Err(_) => return Err(AvbSlotVerifyResult::Io),
         };
 
+        if state.loaded_partitions.len() == AVB_MAX_NUMBER_OF_LOADED_PARTITIONS {
+            crate::avb_error!("Too many loaded partitions.\n");
+            return Err(AvbSlotVerifyResult::Oom);
+        }
         state.loaded_partitions.push(PartitionDataState {
             partition_name: part.to_string(),
             data: raw_data,
@@ -401,7 +413,7 @@ fn load_and_verify_hash_partition<'a>(
     };
 
     let full_partition_name_cstr = to_cstr_buf(&full_partition_name);
-    let full_partition_name_c = CStr::from_bytes_with_nul(&full_partition_name_cstr).unwrap();
+    let full_partition_name_c = CStr::from_bytes_until_nul(&full_partition_name_cstr).unwrap();
 
     let mut image_size = hash_desc.image_size;
     if allow_verification_error {
@@ -424,14 +436,22 @@ fn load_and_verify_hash_partition<'a>(
             }
             RawBufferState::Preloaded(data)
         }
-        Err(_) => {
+        Err(IoError::NotImplemented) => {
             let mut image_buf = try_create_vec_zeroed(image_size_usize)?;
-            ops.read_from_partition(full_partition_name_c, 0, &mut image_buf).map_err(|e| match e {
-                IoError::Oom => AvbSlotVerifyResult::Oom,
-                _ => AvbSlotVerifyResult::Io,
-            })?;
+            let num_read = ops
+                .read_from_partition(full_partition_name_c, 0, &mut image_buf)
+                .map_err(|e| match e {
+                    IoError::Oom => AvbSlotVerifyResult::Oom,
+                    _ => AvbSlotVerifyResult::Io,
+                })?;
+            if num_read != image_buf.len() {
+                crate::avb_error!("Read incorrect number of bytes.\n");
+                return Err(AvbSlotVerifyResult::Io);
+            }
             RawBufferState::Owned(image_buf)
         }
+        Err(IoError::Oom) => return Err(AvbSlotVerifyResult::Oom),
+        Err(_) => return Err(AvbSlotVerifyResult::Io),
     };
 
     let partition_data = match &raw_data {
@@ -481,6 +501,10 @@ fn load_and_verify_hash_partition<'a>(
         verify_result = AvbSlotVerifyResult::Verification;
     }
 
+    if state.loaded_partitions.len() == AVB_MAX_NUMBER_OF_LOADED_PARTITIONS {
+        crate::avb_error!("Too many loaded partitions.\n");
+        return Err(AvbSlotVerifyResult::Oom);
+    }
     state.loaded_partitions.push(PartitionDataState {
         partition_name: part_name,
         data: raw_data,
@@ -508,6 +532,16 @@ fn load_and_verify_vbmeta<'a>(
     out_toplevel_vbmeta_public_key_data: &mut Option<Vec<u8>>,
     use_ab_suffix: bool,
 ) -> Result<AvbSlotVerifyResult, AvbSlotVerifyResult> {
+    let full_partition_name_len = if use_ab_suffix {
+        partition_name.len().checked_add(ab_suffix.len())
+    } else {
+        Some(partition_name.len())
+    };
+    if full_partition_name_len.is_none_or(|len| len >= 32) {
+        crate::avb_error!("Partition name and suffix does not fit.\n");
+        return Err(AvbSlotVerifyResult::InvalidMetadata);
+    }
+
     let is_main_vbmeta = rollback_index_location == 0 && (flags & AVB_SLOT_VERIFY_FLAGS_NO_VBMETA_PARTITION) == 0;
     let look_for_vbmeta_footer = !partition_name.starts_with("vbmeta");
 
@@ -517,7 +551,7 @@ fn load_and_verify_vbmeta<'a>(
         partition_name.to_string()
     };
     let full_partition_name_cstr = to_cstr_buf(&full_partition_name);
-    let full_partition_name_c = CStr::from_bytes_with_nul(&full_partition_name_cstr).unwrap();
+    let full_partition_name_c = CStr::from_bytes_until_nul(&full_partition_name_cstr).unwrap();
 
     let mut vbmeta_offset = 0u64;
     let mut vbmeta_size = 65536usize;
@@ -543,6 +577,8 @@ fn load_and_verify_vbmeta<'a>(
             Err(e) => {
                 if e == IoError::NoSuchPartition {
                     io_ret = Err(IoError::NoSuchPartition);
+                } else if e == IoError::Oom {
+                    return Err(AvbSlotVerifyResult::Oom);
                 } else {
                     crate::avb_error!("Error loading footer.\n");
                     return Err(AvbSlotVerifyResult::Io);
@@ -567,8 +603,9 @@ fn load_and_verify_vbmeta<'a>(
     if io_ret != Err(IoError::NoSuchPartition) {
         vbmeta_buf = vec![0u8; vbmeta_size];
         let io_res = ops.read_from_partition(full_partition_name_c, vbmeta_offset as i64, &mut vbmeta_buf);
-        if let Err(e) = io_res {
-            io_ret = Err(e);
+        match io_res {
+            Ok(num_read) => vbmeta_buf.truncate(num_read),
+            Err(e) => io_ret = Err(e),
         }
     }
 
@@ -591,14 +628,21 @@ fn load_and_verify_vbmeta<'a>(
             );
         } else {
             crate::avb_error!("Error loading vbmeta data.\n");
-            return Err(AvbSlotVerifyResult::Io);
+            return Err(if e == IoError::Oom {
+                AvbSlotVerifyResult::Oom
+            } else {
+                AvbSlotVerifyResult::Io
+            });
         }
     }
 
-    let header_bytes: &[u8; 256] = vbmeta_buf[0..256].try_into().ok().ok_or_else(|| {
-        crate::avb_error!("Error verifying vbmeta image: invalid vbmeta header\n");
-        AvbSlotVerifyResult::InvalidMetadata
-    })?;
+    let header_bytes: &[u8; 256] = vbmeta_buf
+        .get(..256)
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or_else(|| {
+            crate::avb_error!("Error verifying vbmeta image: invalid vbmeta header\n");
+            AvbSlotVerifyResult::InvalidMetadata
+        })?;
     let vbmeta_header = AvbVBMetaImageHeader::try_from_bytes(header_bytes).ok_or_else(|| {
         crate::avb_error!("Error verifying vbmeta image: invalid vbmeta header\n");
         AvbSlotVerifyResult::InvalidMetadata
@@ -731,6 +775,10 @@ fn load_and_verify_vbmeta<'a>(
         + vbmeta_header.authentication_data_block_size as usize
         + vbmeta_header.auxiliary_data_block_size as usize;
 
+    if state.vbmeta_images.len() == MAX_NUMBER_OF_VBMETA_IMAGES {
+        crate::avb_error!("Too many vbmeta images.\n");
+        return Err(AvbSlotVerifyResult::Oom);
+    }
     state.vbmeta_images.push(VBMetaImageState {
         partition_name: partition_name.to_string(),
         vbmeta_data: vbmeta_buf[..vbmeta_size_actual].to_vec(),
@@ -744,13 +792,34 @@ fn load_and_verify_vbmeta<'a>(
         return Ok(ret);
     }
 
-    let descriptors_offset = core::mem::size_of::<AvbVBMetaImageHeader>()
-        + vbmeta_header.authentication_data_block_size as usize
-        + vbmeta_header.descriptors_offset as usize;
-    let descriptors_data = &vbmeta_buf[descriptors_offset..descriptors_offset + vbmeta_header.descriptors_size as usize];
+    let descriptors_data = usize::try_from(vbmeta_header.authentication_data_block_size)
+        .ok()
+        .and_then(|auth_size| core::mem::size_of::<AvbVBMetaImageHeader>().checked_add(auth_size))
+        .and_then(|aux_start| {
+            usize::try_from(vbmeta_header.descriptors_offset)
+                .ok()
+                .and_then(|offset| aux_start.checked_add(offset))
+        })
+        .and_then(|start| {
+            usize::try_from(vbmeta_header.descriptors_size)
+                .ok()
+                .and_then(|size| start.checked_add(size))
+                .map(|end| (start, end))
+        })
+        .and_then(|(start, end)| vbmeta_buf.get(start..end))
+        .unwrap_or_else(|| {
+            crate::avb_error!("Descriptors not inside passed-in data.\n");
+            &[]
+        });
 
     for desc_res in DescriptorIterator::new(descriptors_data) {
-        let desc = desc_res.map_err(|_| AvbSlotVerifyResult::InvalidMetadata)?;
+        let desc = match desc_res {
+            Ok(desc) => desc,
+            Err(DescriptorError::InvalidContainer(_)) => break,
+            Err(DescriptorError::InvalidDescriptor(_)) => {
+                return Err(AvbSlotVerifyResult::InvalidMetadata);
+            }
+        };
         match desc {
             Descriptor::Hash(sub_desc, part_bytes, salt, expected_digest) => {
                 let sub_res = load_and_verify_hash_partition(
@@ -788,7 +857,10 @@ fn load_and_verify_vbmeta<'a>(
                     return Err(AvbSlotVerifyResult::InvalidMetadata);
                 }
                 let chain_use_ab = (chain_desc.flags & 1) == 0;
-                let part_name_str = String::from_utf8_lossy(part_bytes);
+                let part_name_str = core::str::from_utf8(part_bytes).map_err(|_| {
+                    crate::avb_error!("Partition name is not valid UTF-8.\n");
+                    AvbSlotVerifyResult::InvalidMetadata
+                })?;
 
                 let sub_res = load_and_verify_vbmeta(
                     ops,
@@ -798,7 +870,7 @@ fn load_and_verify_vbmeta<'a>(
                     allow_verification_error,
                     toplevel_vbmeta_flags,
                     chain_desc.rollback_index_location,
-                    &part_name_str,
+                    part_name_str,
                     Some(expected_pk),
                     state,
                     out_algorithm_type,
@@ -820,6 +892,10 @@ fn load_and_verify_vbmeta<'a>(
                 }
             }
             Descriptor::KernelCmdline(cmd_desc, cmdline_bytes) => {
+                let cmdline_str = core::str::from_utf8(cmdline_bytes).map_err(|_| {
+                    crate::avb_error!("Kernel cmdline is not valid UTF-8.\n");
+                    AvbSlotVerifyResult::InvalidMetadata
+                })?;
                 let apply_cmdline = if (*toplevel_vbmeta_flags & 1) != 0 {
                     (cmd_desc.flags & 1) == 0
                 } else {
@@ -827,19 +903,25 @@ fn load_and_verify_vbmeta<'a>(
                 };
 
                 if apply_cmdline {
-                    let cmdline_str = String::from_utf8_lossy(cmdline_bytes);
                     if !state.cmdline.is_empty() {
                         state.cmdline.push(' ');
                     }
-                    state.cmdline.push_str(&cmdline_str);
+                    state.cmdline.push_str(cmdline_str);
                 }
             }
             Descriptor::Hashtree(tree_desc, part_bytes, _, _) => {
                 if tree_desc.root_digest_len == 0 {
-                    let part_name_str = String::from_utf8_lossy(part_bytes);
+                    let part_name_str = core::str::from_utf8(part_bytes).map_err(|_| {
+                        crate::avb_error!("Partition name is not valid UTF-8.\n");
+                        AvbSlotVerifyResult::InvalidMetadata
+                    })?;
                     let use_ab = (tree_desc.flags & 1) == 0;
                     if use_ab && !ab_suffix.is_empty() {
                         crate::avb_error!("Cannot use A/B with a persistent root digest.\n");
+                        return Err(AvbSlotVerifyResult::InvalidMetadata);
+                    }
+                    if part_bytes.len() >= 32 {
+                        crate::avb_error!("Partition name does not fit.\n");
                         return Err(AvbSlotVerifyResult::InvalidMetadata);
                     }
 
@@ -856,7 +938,7 @@ fn load_and_verify_vbmeta<'a>(
                     };
 
                     let mut digest_buf = vec![0u8; digest_len];
-                    read_persistent_digest(ops, &part_name_str, digest_len, None, &mut digest_buf)?;
+                    read_persistent_digest(ops, part_name_str, digest_len, None, &mut digest_buf)?;
 
                     let subst_key = format!("$(AVB_{}_ROOT_DIGEST)", part_name_str.to_uppercase());
                     let subst_val = bin2hex(&digest_buf);
@@ -883,7 +965,7 @@ fn load_and_verify_vbmeta<'a>(
 fn has_system_partition(ops: &mut dyn Ops, ab_suffix: &str) -> bool {
     let name = format!("system{}", ab_suffix);
     let name_cstr = to_cstr_buf(&name);
-    let name_c = CStr::from_bytes_with_nul(&name_cstr).unwrap();
+    let name_c = CStr::from_bytes_until_nul(&name_cstr).unwrap();
     let mut guid_buf = [0u8; 37];
     ops.get_unique_guid_for_partition(name_c, &mut guid_buf).is_ok()
 }
@@ -928,7 +1010,10 @@ fn append_options<'a>(
 
     cmdline_append_version(&mut state.cmdline, "androidboot.vbmeta.avb_version", 1, 4);
 
-    let is_unlocked = ops.read_is_device_unlocked().map_err(|_| AvbSlotVerifyResult::Io)?;
+    let is_unlocked = ops.read_is_device_unlocked().map_err(|e| match e {
+        IoError::Oom => AvbSlotVerifyResult::Oom,
+        _ => AvbSlotVerifyResult::Io,
+    })?;
     cmdline_append_option(&mut state.cmdline, "androidboot.vbmeta.device_state", if is_unlocked { "unlocked" } else { "locked" });
 
     let (hash_alg, digest_type, _) = match algorithm_type {
@@ -1026,10 +1111,15 @@ fn sub_cmdline(
         }
         let part_name = format!("{}{}", part_names_to_use[i], ab_suffix);
         let part_name_cstr = to_cstr_buf(&part_name);
-        let part_name_c = CStr::from_bytes_with_nul(&part_name_cstr).unwrap();
+        let part_name_c = CStr::from_bytes_until_nul(&part_name_cstr).unwrap();
 
         let mut guid_buf = [0u8; 37];
-        let guid = ops.get_unique_guid_for_partition(part_name_c, &mut guid_buf).map_err(|_| AvbSlotVerifyResult::Io)?;
+        let guid = ops
+            .get_unique_guid_for_partition(part_name_c, &mut guid_buf)
+            .map_err(|e| match e {
+                IoError::Oom => AvbSlotVerifyResult::Oom,
+                _ => AvbSlotVerifyResult::Io,
+            })?;
         ret = ret.replace(placeholder, guid);
     }
 

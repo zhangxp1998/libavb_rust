@@ -9,7 +9,7 @@ fn setup_test_assets() {
         .parent()
         .expect("failed to get parent directory of exe");
 
-    let avb_dir = Path::new("/usr/local/google/home/zhangkelvin/Downloads/avb");
+    let avb_dir = Path::new(env!("AVB_SOURCE_DIR"));
 
     // Symlink avbtool.py
     let avbtool_src = avb_dir.join("avbtool.py");
@@ -48,8 +48,7 @@ fn setup_test_assets() {
     }
 
     // Add fec tool to PATH
-    let fec_dir = "/usr/local/google/home/zhangkelvin/uefi-gbl-mainline/prebuilts/kernel-build-tools/linux_musl-x86/bin";
-    if let Some(path) = env::var_os("PATH") {
+    if let (Some(fec_dir), Some(path)) = (env::var_os("FEC_DIR"), env::var_os("PATH")) {
         let mut paths = env::split_paths(&path).collect::<Vec<_>>();
         paths.insert(0, std::path::PathBuf::from(fec_dir));
         let new_path = env::join_paths(paths).unwrap();
@@ -61,7 +60,7 @@ fn setup_test_assets() {
 #[test]
 fn test_run_all_gtests() {
     setup_test_assets();
-    
+
     let exe_path = env::current_exe().expect("failed to get current exe path");
     let exe_dir = exe_path
         .parent()
@@ -85,9 +84,9 @@ fn test_run_all_gtests() {
     });
 
     let rc = unsafe { libavb_test_runner::run_all_gtests() };
-    
+
     // We don't join the monitor thread to avoid blocking if the test finished fast,
     // but the test runner process will exit anyway.
-    
+
     assert_eq!(rc, 0, "GTests failed with exit code {}", rc);
 }

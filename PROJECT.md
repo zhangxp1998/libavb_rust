@@ -29,7 +29,7 @@ The Rust port must expose the C ABI defined in:
 - Structure layouts must match exactly (e.g. `AvbVBMetaImageHeader`, `AvbDescriptor`). We must use `#[repr(C, packed)]` or `#[repr(C)]` where appropriate.
 
 ## Code Layout
-- `/usr/local/google/home/zhangkelvin/Downloads/libavb_rust/` (Project Root)
+- the repository root (Project Root)
   - `libavb/` (Original C headers to be preserved, C source files to be phased out)
   - `libavb_rs/` (Rust core library crate)
     - `Cargo.toml`
@@ -44,6 +44,7 @@ The Rust port must expose the C ABI defined in:
   - `examples/` (C examples, e.g. `avb_cert_slot_verify.c`)
 
 ## Verification Path for Googletest
-We will use the Googletest/Googlemock sources located at:
-`/usr/local/google/home/zhangkelvin/uefi-gbl-mainline/external/googletest`
-Our `libavb_test_runner`'s `build.rs` will include and compile GTest/GMock from this path.
+The CMake runner uses an installed GTest package when `GTEST_DIR` is unset.
+Set `GTEST_DIR` to a googletest source tree to override package discovery or
+when using the Cargo runner; `libavb_test_runner` compiles GTest/GMock from
+that source tree.

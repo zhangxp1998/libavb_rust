@@ -14,7 +14,7 @@
 
 //! Safe Rust implementation of SHA-256 and SHA-512 FFI.
 
-use crate::crypto::{AvbSHA256Ctx, AvbSHA512Ctx};
+use crate::crypto::{AvbSHA256Ctx, AvbSHA256ImplCtx, AvbSHA512Ctx, AvbSHA512ImplCtx};
 
 const K32: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -174,10 +174,7 @@ pub unsafe extern "C" fn avb_sha256_init(ctx: *mut AvbSHA256Ctx) {
     if ctx.is_null() {
         return;
     }
-    let impl_ctx = &mut (*ctx).r#impl;
-    impl_ctx.h = H32_INIT;
-    impl_ctx.len = 0;
-    impl_ctx.tot_len = 0;
+    ctx.write(AvbSHA256Ctx::new());
 }
 
 #[no_mangle]
@@ -252,10 +249,7 @@ pub unsafe extern "C" fn avb_sha512_init(ctx: *mut AvbSHA512Ctx) {
     if ctx.is_null() {
         return;
     }
-    let impl_ctx = &mut (*ctx).r#impl;
-    impl_ctx.h = H64_INIT;
-    impl_ctx.len = 0;
-    impl_ctx.tot_len = 0;
+    ctx.write(AvbSHA512Ctx::new());
 }
 
 #[no_mangle]
@@ -328,11 +322,14 @@ pub unsafe extern "C" fn avb_sha512_final(ctx: *mut AvbSHA512Ctx) -> *mut u8 {
 impl AvbSHA256Ctx {
     /// Safe initialization of SHA256 context.
     pub fn new() -> Self {
-        let mut ctx = core::mem::MaybeUninit::<Self>::uninit();
-        // SAFETY: avb_sha256_init initializes the memory.
-        unsafe {
-            avb_sha256_init(ctx.as_mut_ptr());
-            ctx.assume_init()
+        Self {
+            r#impl: AvbSHA256ImplCtx {
+                h: H32_INIT,
+                tot_len: 0,
+                len: 0,
+                block: [0; 128],
+            },
+            buf: [0; 32],
         }
     }
 
@@ -359,11 +356,14 @@ impl AvbSHA256Ctx {
 impl AvbSHA512Ctx {
     /// Safe initialization of SHA512 context.
     pub fn new() -> Self {
-        let mut ctx = core::mem::MaybeUninit::<Self>::uninit();
-        // SAFETY: avb_sha512_init initializes the memory.
-        unsafe {
-            avb_sha512_init(ctx.as_mut_ptr());
-            ctx.assume_init()
+        Self {
+            r#impl: AvbSHA512ImplCtx {
+                h: H64_INIT,
+                tot_len: 0,
+                len: 0,
+                block: [0; 256],
+            },
+            buf: [0; 64],
         }
     }
 
@@ -387,3 +387,18 @@ impl AvbSHA512Ctx {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contexts_are_fully_initialized() {
+        let sha256 = AvbSHA256Ctx::new();
+        assert_eq!(sha256.r#impl.block, [0; 128]);
+        assert_eq!(sha256.buf, [0; 32]);
+
+        let sha512 = AvbSHA512Ctx::new();
+        assert_eq!(sha512.r#impl.block, [0; 256]);
+        assert_eq!(sha512.buf, [0; 64]);
+    }
+}

@@ -5,8 +5,20 @@ set(CMAKE_C_STANDARD 99)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-set(AVB_DIR "/usr/local/google/home/zhangkelvin/Downloads/avb")
-set(GTEST_DIR "/usr/local/google/home/zhangkelvin/uefi-gbl-mainline/external/googletest")
+set(AVB_DIR "${CMAKE_CURRENT_SOURCE_DIR}" CACHE PATH "Path to the AVB source tree")
+set(GTEST_DIR "" CACHE PATH "Optional path to a googletest source tree")
+
+if(GTEST_DIR)
+    add_subdirectory("${GTEST_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/googletest" EXCLUDE_FROM_ALL)
+else()
+    find_package(GTest REQUIRED)
+endif()
+
+if(NOT TARGET GTest::gmock)
+    message(FATAL_ERROR
+        "GoogleMock was not found. Install libgmock-dev or set GTEST_DIR "
+        "to a googletest source tree.")
+endif()
 
 # Define header include paths
 include_directories(
@@ -14,10 +26,6 @@ include_directories(
     ${AVB_DIR}/libavb/crypto
     ${AVB_DIR}/test
     ${CMAKE_CURRENT_SOURCE_DIR}/libavb_test_runner/stubs
-    ${GTEST_DIR}/googletest/include
-    ${GTEST_DIR}/googlemock/include
-    ${GTEST_DIR}/googletest
-    ${GTEST_DIR}/googlemock
 )
 
 # 1. Target: libavb_c (C Reference Implementation)
@@ -49,7 +57,7 @@ target_compile_definitions(avb_c PRIVATE AVB_COMPILATION AVB_DISABLE_MLDSA)
 
 # 2. Target: libavb_rs (Rust Cargo library build)
 add_custom_target(cargo_build ALL
-    COMMAND cargo build --release
+    COMMAND cargo build --release -p libavb_rs
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
 )
 
@@ -64,8 +72,6 @@ set(UNIT_TEST_SOURCES
     ${AVB_DIR}/libavb_ab/avb_ab_flow.c
     ${AVB_DIR}/libavb_cert/avb_cert_validate.c
     ${AVB_DIR}/examples/cert/avb_cert_slot_verify.c
-    ${GTEST_DIR}/googletest/src/gtest-all.cc
-    ${GTEST_DIR}/googlemock/src/gmock-all.cc
     libavb_test_runner/stubs/stubs.cc
     ${AVB_DIR}/test/avb_ab_flow_unittest.cc
     ${AVB_DIR}/test/avb_cert_validate_unittest.cc
@@ -81,6 +87,7 @@ set(UNIT_TEST_SOURCES
 )
 
 add_library(avb_unittest_cpp STATIC ${UNIT_TEST_SOURCES})
+target_link_libraries(avb_unittest_cpp PUBLIC GTest::gtest GTest::gmock)
 target_compile_definitions(avb_unittest_cpp PRIVATE 
     AVB_COMPILATION 
     AVB_DISABLE_MLDSA 

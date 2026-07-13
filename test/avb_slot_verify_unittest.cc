@@ -50,7 +50,71 @@ class AvbSlotVerifyTest : public BaseAvbToolTest,
   void CmdlineWithChainedHashtreeVerification(bool hashtree_verification_on);
   void VerificationDisabled(bool use_avbctl,
                             bool preload,
-                            bool has_system_partition);
+                            bool has_system_partition,
+                            AvbSlotVerifyResult expected_error_result =
+                                AVB_SLOT_VERIFY_RESULT_OK);
+
+  AvbIOResult read_from_partition(const char* partition,
+                                  int64_t offset,
+                                  size_t num_bytes,
+                                  void* buffer,
+                                  size_t* out_num_read) override {
+    AvbIOResult result = FakeAvbOpsDelegateWithDefaults::read_from_partition(
+        partition, offset, num_bytes, buffer, out_num_read);
+    if (footer_read_oom_ && offset == -AVB_FOOTER_SIZE) {
+      return AVB_IO_RESULT_ERROR_OOM;
+    }
+    if (result == AVB_IO_RESULT_OK && short_read_boot_ &&
+        std::string(partition) == "boot_a" && offset == 0 &&
+        *out_num_read > 0) {
+      --*out_num_read;
+    }
+    if (result == AVB_IO_RESULT_OK && short_read_vbmeta_ &&
+        std::string(partition) == "vbmeta_a" && offset == 0 &&
+        *out_num_read > 0) {
+      --*out_num_read;
+    }
+    return result;
+  }
+
+  AvbIOResult get_preloaded_partition(
+      const char* partition,
+      size_t num_bytes,
+      uint8_t** out_pointer,
+      size_t* out_num_bytes_preloaded) override {
+    if (preload_io_result_ != AVB_IO_RESULT_OK) {
+      return preload_io_result_;
+    }
+    return FakeAvbOpsDelegateWithDefaults::get_preloaded_partition(
+        partition, num_bytes, out_pointer, out_num_bytes_preloaded);
+  }
+
+  AvbIOResult read_is_device_unlocked(AvbOps* ops,
+                                      bool* out_is_device_unlocked) override {
+    if (device_unlocked_io_result_ != AVB_IO_RESULT_OK) {
+      return device_unlocked_io_result_;
+    }
+    return FakeAvbOpsDelegateWithDefaults::read_is_device_unlocked(
+        ops, out_is_device_unlocked);
+  }
+
+  AvbIOResult get_unique_guid_for_partition(AvbOps* ops,
+                                            const char* partition,
+                                            char* guid_buf,
+                                            size_t guid_buf_size) override {
+    if (guid_io_result_ != AVB_IO_RESULT_OK) {
+      return guid_io_result_;
+    }
+    return FakeAvbOpsDelegateWithDefaults::get_unique_guid_for_partition(
+        ops, partition, guid_buf, guid_buf_size);
+  }
+
+  AvbIOResult preload_io_result_ = AVB_IO_RESULT_OK;
+  AvbIOResult device_unlocked_io_result_ = AVB_IO_RESULT_OK;
+  AvbIOResult guid_io_result_ = AVB_IO_RESULT_OK;
+  bool footer_read_oom_ = false;
+  bool short_read_boot_ = false;
+  bool short_read_vbmeta_ = false;
 };
 
 // This digest appears in all tests that check the kernel commandline options
@@ -2663,7 +2727,9 @@ TEST_F(AvbSlotVerifyTest, CmdlineWithChainedHashtreeVerificationOn) {
 
 void AvbSlotVerifyTest::VerificationDisabled(bool use_avbctl,
                                              bool preload_boot,
-                                             bool has_system_partition) {
+                                             bool has_system_partition,
+                                             AvbSlotVerifyResult
+                                                 expected_error_result) {
   const size_t boot_part_size = 32 * 1024 * 1024;
   const size_t dtbo_part_size = 4 * 1024 * 1024;
   const size_t rootfs_size = 1028 * 1024;
@@ -2780,7 +2846,9 @@ void AvbSlotVerifyTest::VerificationDisabled(bool use_avbctl,
   // ERROR_VERIFICATION instead of OK.
   //
   AvbSlotVerifyResult expected_result = AVB_SLOT_VERIFY_RESULT_OK;
-  if (use_avbctl) {
+  if (expected_error_result != AVB_SLOT_VERIFY_RESULT_OK) {
+    expected_result = expected_error_result;
+  } else if (use_avbctl) {
     expected_result = AVB_SLOT_VERIFY_RESULT_ERROR_VERIFICATION;
   }
   AvbSlotVerifyData* slot_data = NULL;
@@ -2792,6 +2860,9 @@ void AvbSlotVerifyTest::VerificationDisabled(bool use_avbctl,
                             AVB_SLOT_VERIFY_FLAGS_ALLOW_VERIFICATION_ERROR,
                             AVB_HASHTREE_ERROR_MODE_RESTART_AND_INVALIDATE,
                             &slot_data));
+  if (slot_data == nullptr) {
+    return;
+  }
   EXPECT_NE(nullptr, slot_data);
   if (has_system_partition) {
     EXPECT_EQ("root=PARTUUID=1234-fake-guid-for:system_a",
@@ -2838,6 +2909,526 @@ TEST_F(AvbSlotVerifyTest, VerificationDisabledUnmodifiedPreloadBoot) {
   VerificationDisabled(false,  // use_avbctl
                        true,   // preload_boot
                        true);  // has_system_partition
+}
+
+TEST_F(AvbSlotVerifyTest, PreloadOomIsPropagated) {
+  preload_io_result_ = AVB_IO_RESULT_ERROR_OOM;
+  VerificationDisabled(false,
+                       true,
+                       true,
+                       AVB_SLOT_VERIFY_RESULT_ERROR_OOM);
+}
+
+TEST_F(AvbSlotVerifyTest, PreloadIoErrorIsPropagated) {
+  preload_io_result_ = AVB_IO_RESULT_ERROR_IO;
+  VerificationDisabled(false,
+                       true,
+                       true,
+                       AVB_SLOT_VERIFY_RESULT_ERROR_IO);
+}
+
+TEST_F(AvbSlotVerifyTest, SuccessfulShortReadIsRejected) {
+  short_read_boot_ = true;
+  VerificationDisabled(false,
+                       false,
+                       true,
+                       AVB_SLOT_VERIFY_RESULT_ERROR_IO);
+}
+
+TEST_F(AvbSlotVerifyTest, OutOfBoundsDescriptorsPreserveVerificationError) {
+  GenerateVBMetaImage("vbmeta_a.img",
+                      "SHA256_RSA2048",
+                      0,
+                      "test/data/testkey_rsa2048.pem",
+                      "--internal_release_string \"\"");
+  ops_.set_expected_public_key(PublicKeyAVB("test/data/testkey_rsa2048.pem"));
+
+  uint64_t descriptors_offset = avb_htobe64(65536);
+  uint64_t descriptors_size = avb_htobe64(sizeof(AvbDescriptor));
+  EXPECT_EQ(AVB_IO_RESULT_OK,
+            ops_.avb_ops()->write_to_partition(
+                ops_.avb_ops(),
+                "vbmeta_a",
+                offsetof(AvbVBMetaImageHeader, descriptors_offset),
+                sizeof descriptors_offset,
+                &descriptors_offset));
+  EXPECT_EQ(AVB_IO_RESULT_OK,
+            ops_.avb_ops()->write_to_partition(
+                ops_.avb_ops(),
+                "vbmeta_a",
+                offsetof(AvbVBMetaImageHeader, descriptors_size),
+                sizeof descriptors_size,
+                &descriptors_size));
+
+  AvbSlotVerifyData* slot_data = nullptr;
+  const char* requested_partitions[] = {"boot", nullptr};
+  EXPECT_EQ(AVB_SLOT_VERIFY_RESULT_ERROR_VERIFICATION,
+            avb_slot_verify(ops_.avb_ops(),
+                            requested_partitions,
+                            "_a",
+                            AVB_SLOT_VERIFY_FLAGS_ALLOW_VERIFICATION_ERROR,
+                            AVB_HASHTREE_ERROR_MODE_RESTART_AND_INVALIDATE,
+                            &slot_data));
+  ASSERT_NE(nullptr, slot_data);
+  avb_slot_verify_data_free(slot_data);
+}
+
+TEST_F(AvbSlotVerifyTest, OverflowingDescriptorLengthPreservesVerificationError) {
+  GenerateVBMetaImage("vbmeta_a.img",
+                      "SHA256_RSA2048",
+                      0,
+                      "test/data/testkey_rsa2048.pem",
+                      "--internal_release_string \"\"");
+  ops_.set_expected_public_key(PublicKeyAVB("test/data/testkey_rsa2048.pem"));
+
+  AvbVBMetaImageHeader raw_header;
+  AvbVBMetaImageHeader header;
+  size_t num_read = 0;
+  ASSERT_EQ(AVB_IO_RESULT_OK,
+            ops_.avb_ops()->read_from_partition(ops_.avb_ops(),
+                                                "vbmeta_a",
+                                                0,
+                                                sizeof raw_header,
+                                                &raw_header,
+                                                &num_read));
+  ASSERT_EQ(sizeof raw_header, num_read);
+  avb_vbmeta_image_header_to_host_byte_order(&raw_header, &header);
+
+  uint64_t descriptors_offset = 0;
+  uint64_t descriptors_size = avb_htobe64(sizeof(AvbDescriptor));
+  EXPECT_EQ(AVB_IO_RESULT_OK,
+            ops_.avb_ops()->write_to_partition(
+                ops_.avb_ops(),
+                "vbmeta_a",
+                offsetof(AvbVBMetaImageHeader, descriptors_offset),
+                sizeof descriptors_offset,
+                &descriptors_offset));
+  EXPECT_EQ(AVB_IO_RESULT_OK,
+            ops_.avb_ops()->write_to_partition(
+                ops_.avb_ops(),
+                "vbmeta_a",
+                offsetof(AvbVBMetaImageHeader, descriptors_size),
+                sizeof descriptors_size,
+                &descriptors_size));
+
+  AvbDescriptor descriptor = {
+      avb_htobe64(0),
+      avb_htobe64(UINT64_MAX - 7),
+  };
+  EXPECT_EQ(AVB_IO_RESULT_OK,
+            ops_.avb_ops()->write_to_partition(
+                ops_.avb_ops(),
+                "vbmeta_a",
+                sizeof(AvbVBMetaImageHeader) +
+                    header.authentication_data_block_size,
+                sizeof descriptor,
+                &descriptor));
+
+  AvbSlotVerifyData* slot_data = nullptr;
+  const char* requested_partitions[] = {"boot", nullptr};
+  EXPECT_EQ(AVB_SLOT_VERIFY_RESULT_ERROR_VERIFICATION,
+            avb_slot_verify(ops_.avb_ops(),
+                            requested_partitions,
+                            "_a",
+                            AVB_SLOT_VERIFY_FLAGS_ALLOW_VERIFICATION_ERROR,
+                            AVB_HASHTREE_ERROR_MODE_RESTART_AND_INVALIDATE,
+                            &slot_data));
+  ASSERT_NE(nullptr, slot_data);
+  avb_slot_verify_data_free(slot_data);
+}
+
+TEST_F(AvbSlotVerifyTest, InvalidUtf8KernelCmdlineIsInvalidMetadata) {
+  GenerateVBMetaImage("vbmeta_a.img",
+                      "SHA256_RSA2048",
+                      0,
+                      "test/data/testkey_rsa2048.pem",
+                      "--kernel_cmdline X --internal_release_string \"\"");
+  ops_.set_expected_public_key(PublicKeyAVB("test/data/testkey_rsa2048.pem"));
+
+  uint64_t image_size = 0;
+  ASSERT_EQ(AVB_IO_RESULT_OK,
+            ops_.avb_ops()->get_size_of_partition(
+                ops_.avb_ops(), "vbmeta_a", &image_size));
+  std::vector<uint8_t> image(image_size);
+  size_t num_read = 0;
+  ASSERT_EQ(AVB_IO_RESULT_OK,
+            ops_.avb_ops()->read_from_partition(ops_.avb_ops(),
+                                                "vbmeta_a",
+                                                0,
+                                                image.size(),
+                                                image.data(),
+                                                &num_read));
+  ASSERT_EQ(image.size(), num_read);
+
+  size_t num_descriptors = 0;
+  const AvbDescriptor** descriptors =
+      avb_descriptor_get_all(image.data(), image.size(), &num_descriptors);
+  ASSERT_NE(nullptr, descriptors);
+  ASSERT_EQ(1U, num_descriptors);
+  const auto* cmdline =
+      reinterpret_cast<const uint8_t*>(descriptors[0]) +
+      sizeof(AvbKernelCmdlineDescriptor);
+  const size_t cmdline_offset = cmdline - image.data();
+  avb_free(descriptors);
+
+  const uint8_t invalid_utf8 = 0xff;
+  ASSERT_EQ(AVB_IO_RESULT_OK,
+            ops_.avb_ops()->write_to_partition(ops_.avb_ops(),
+                                               "vbmeta_a",
+                                               cmdline_offset,
+                                               sizeof invalid_utf8,
+                                               &invalid_utf8));
+
+  AvbSlotVerifyData* slot_data = nullptr;
+  const char* requested_partitions[] = {"boot", nullptr};
+  EXPECT_EQ(AVB_SLOT_VERIFY_RESULT_ERROR_INVALID_METADATA,
+            avb_slot_verify(ops_.avb_ops(),
+                            requested_partitions,
+                            "_a",
+                            AVB_SLOT_VERIFY_FLAGS_ALLOW_VERIFICATION_ERROR,
+                            AVB_HASHTREE_ERROR_MODE_RESTART_AND_INVALIDATE,
+                            &slot_data));
+  EXPECT_EQ(nullptr, slot_data);
+  if (slot_data != nullptr) {
+    avb_slot_verify_data_free(slot_data);
+  }
+}
+
+TEST_F(AvbSlotVerifyTest, InvalidUtf8ChainPartitionIsInvalidMetadata) {
+  std::filesystem::path pk_path = testdir_ / "testkey_rsa4096.avbpubkey";
+  EXPECT_COMMAND(
+      0,
+      "./avbtool.py extract_public_key --key test/data/testkey_rsa4096.pem"
+      " --output %s",
+      pk_path.c_str());
+  GenerateVBMetaImage(
+      "vbmeta_a.img",
+      "SHA256_RSA2048",
+      0,
+      "test/data/testkey_rsa2048.pem",
+      android::base::StringPrintf("--chain_partition boot:1:%s "
+                                  "--internal_release_string \"\"",
+                                  pk_path.c_str()));
+  ops_.set_expected_public_key(PublicKeyAVB("test/data/testkey_rsa2048.pem"));
+
+  uint64_t image_size = 0;
+  ASSERT_EQ(AVB_IO_RESULT_OK,
+            ops_.avb_ops()->get_size_of_partition(
+                ops_.avb_ops(), "vbmeta_a", &image_size));
+  std::vector<uint8_t> image(image_size);
+  size_t num_read = 0;
+  ASSERT_EQ(AVB_IO_RESULT_OK,
+            ops_.avb_ops()->read_from_partition(ops_.avb_ops(),
+                                                "vbmeta_a",
+                                                0,
+                                                image.size(),
+                                                image.data(),
+                                                &num_read));
+  ASSERT_EQ(image.size(), num_read);
+
+  size_t num_descriptors = 0;
+  const AvbDescriptor** descriptors =
+      avb_descriptor_get_all(image.data(), image.size(), &num_descriptors);
+  ASSERT_NE(nullptr, descriptors);
+  ASSERT_EQ(1U, num_descriptors);
+  const auto* partition_name =
+      reinterpret_cast<const uint8_t*>(descriptors[0]) +
+      sizeof(AvbChainPartitionDescriptor);
+  const size_t partition_name_offset = partition_name - image.data();
+  avb_free(descriptors);
+
+  const uint8_t invalid_utf8 = 0xff;
+  ASSERT_EQ(AVB_IO_RESULT_OK,
+            ops_.avb_ops()->write_to_partition(ops_.avb_ops(),
+                                               "vbmeta_a",
+                                               partition_name_offset,
+                                               sizeof invalid_utf8,
+                                               &invalid_utf8));
+
+  AvbSlotVerifyData* slot_data = nullptr;
+  const char* requested_partitions[] = {"boot", nullptr};
+  EXPECT_EQ(AVB_SLOT_VERIFY_RESULT_ERROR_INVALID_METADATA,
+            avb_slot_verify(ops_.avb_ops(),
+                            requested_partitions,
+                            "_a",
+                            AVB_SLOT_VERIFY_FLAGS_ALLOW_VERIFICATION_ERROR,
+                            AVB_HASHTREE_ERROR_MODE_RESTART_AND_INVALIDATE,
+                            &slot_data));
+  EXPECT_EQ(nullptr, slot_data);
+  if (slot_data != nullptr) {
+    avb_slot_verify_data_free(slot_data);
+  }
+}
+
+TEST_F(AvbSlotVerifyTest, EmbeddedNulChainPartitionDoesNotAbort) {
+  std::filesystem::path pk_path = testdir_ / "testkey_rsa4096.avbpubkey";
+  EXPECT_COMMAND(
+      0,
+      "./avbtool.py extract_public_key --key test/data/testkey_rsa4096.pem"
+      " --output %s",
+      pk_path.c_str());
+  GenerateVBMetaImage(
+      "vbmeta_a.img",
+      "SHA256_RSA2048",
+      0,
+      "test/data/testkey_rsa2048.pem",
+      android::base::StringPrintf("--chain_partition boot:1:%s "
+                                  "--internal_release_string \"\"",
+                                  pk_path.c_str()));
+  ops_.set_expected_public_key(PublicKeyAVB("test/data/testkey_rsa2048.pem"));
+
+  uint64_t image_size = 0;
+  ASSERT_EQ(AVB_IO_RESULT_OK,
+            ops_.avb_ops()->get_size_of_partition(
+                ops_.avb_ops(), "vbmeta_a", &image_size));
+  std::vector<uint8_t> image(image_size);
+  size_t num_read = 0;
+  ASSERT_EQ(AVB_IO_RESULT_OK,
+            ops_.avb_ops()->read_from_partition(ops_.avb_ops(),
+                                                "vbmeta_a",
+                                                0,
+                                                image.size(),
+                                                image.data(),
+                                                &num_read));
+  ASSERT_EQ(image.size(), num_read);
+
+  size_t num_descriptors = 0;
+  const AvbDescriptor** descriptors =
+      avb_descriptor_get_all(image.data(), image.size(), &num_descriptors);
+  ASSERT_NE(nullptr, descriptors);
+  ASSERT_EQ(1U, num_descriptors);
+  const auto* partition_name =
+      reinterpret_cast<const uint8_t*>(descriptors[0]) +
+      sizeof(AvbChainPartitionDescriptor);
+  const size_t partition_name_offset = partition_name - image.data();
+  avb_free(descriptors);
+
+  const uint8_t embedded_nul = 0;
+  ASSERT_EQ(AVB_IO_RESULT_OK,
+            ops_.avb_ops()->write_to_partition(ops_.avb_ops(),
+                                               "vbmeta_a",
+                                               partition_name_offset + 1,
+                                               sizeof embedded_nul,
+                                               &embedded_nul));
+
+  AvbSlotVerifyData* slot_data = nullptr;
+  const char* requested_partitions[] = {"boot", nullptr};
+  EXPECT_EQ(AVB_SLOT_VERIFY_RESULT_ERROR_IO,
+            avb_slot_verify(ops_.avb_ops(),
+                            requested_partitions,
+                            "_a",
+                            AVB_SLOT_VERIFY_FLAGS_ALLOW_VERIFICATION_ERROR,
+                            AVB_HASHTREE_ERROR_MODE_RESTART_AND_INVALIDATE,
+                            &slot_data));
+  EXPECT_EQ(nullptr, slot_data);
+  if (slot_data != nullptr) {
+    avb_slot_verify_data_free(slot_data);
+  }
+}
+
+TEST_F(AvbSlotVerifyTest,
+       InvalidUtf8PersistentHashtreePartitionIsInvalidMetadata) {
+  const size_t partition_size = 1024 * 1024;
+  std::string factory_path = GenerateImage("factory.img", 64 * 1024);
+  EXPECT_COMMAND(0,
+                 "./avbtool.py add_hashtree_footer"
+                 " --image %s"
+                 " --partition_name factory"
+                 " --partition_size %zd"
+                 " --hash_algorithm sha256"
+                 " --do_not_generate_fec"
+                 " --use_persistent_digest"
+                 " --do_not_use_ab"
+                 " --internal_release_string \"\"",
+                 factory_path.c_str(),
+                 partition_size);
+  GenerateVBMetaImage(
+      "vbmeta_a.img",
+      "SHA256_RSA2048",
+      0,
+      "test/data/testkey_rsa2048.pem",
+      android::base::StringPrintf("--include_descriptors_from_image %s "
+                                  "--internal_release_string \"\"",
+                                  factory_path.c_str()));
+  ops_.set_expected_public_key(PublicKeyAVB("test/data/testkey_rsa2048.pem"));
+
+  uint64_t image_size = 0;
+  ASSERT_EQ(AVB_IO_RESULT_OK,
+            ops_.avb_ops()->get_size_of_partition(
+                ops_.avb_ops(), "vbmeta_a", &image_size));
+  std::vector<uint8_t> image(image_size);
+  size_t num_read = 0;
+  ASSERT_EQ(AVB_IO_RESULT_OK,
+            ops_.avb_ops()->read_from_partition(ops_.avb_ops(),
+                                                "vbmeta_a",
+                                                0,
+                                                image.size(),
+                                                image.data(),
+                                                &num_read));
+  ASSERT_EQ(image.size(), num_read);
+
+  size_t num_descriptors = 0;
+  const AvbDescriptor** descriptors =
+      avb_descriptor_get_all(image.data(), image.size(), &num_descriptors);
+  ASSERT_NE(nullptr, descriptors);
+  ASSERT_EQ(1U, num_descriptors);
+  const auto* partition_name =
+      reinterpret_cast<const uint8_t*>(descriptors[0]) +
+      sizeof(AvbHashtreeDescriptor);
+  const size_t partition_name_offset = partition_name - image.data();
+  avb_free(descriptors);
+
+  const uint8_t invalid_utf8 = 0xff;
+  ASSERT_EQ(AVB_IO_RESULT_OK,
+            ops_.avb_ops()->write_to_partition(ops_.avb_ops(),
+                                               "vbmeta_a",
+                                               partition_name_offset,
+                                               sizeof invalid_utf8,
+                                               &invalid_utf8));
+
+  AvbSlotVerifyData* slot_data = nullptr;
+  const char* requested_partitions[] = {"boot", nullptr};
+  EXPECT_EQ(AVB_SLOT_VERIFY_RESULT_ERROR_INVALID_METADATA,
+            avb_slot_verify(ops_.avb_ops(),
+                            requested_partitions,
+                            "_a",
+                            AVB_SLOT_VERIFY_FLAGS_ALLOW_VERIFICATION_ERROR,
+                            AVB_HASHTREE_ERROR_MODE_RESTART_AND_INVALIDATE,
+                            &slot_data));
+  EXPECT_EQ(nullptr, slot_data);
+  if (slot_data != nullptr) {
+    avb_slot_verify_data_free(slot_data);
+  }
+}
+
+TEST_F(AvbSlotVerifyTest, DeviceUnlockedOomIsPropagated) {
+  GenerateVBMetaImage("vbmeta_a.img",
+                      "SHA256_RSA2048",
+                      0,
+                      "test/data/testkey_rsa2048.pem",
+                      "--internal_release_string \"\"");
+  ops_.set_expected_public_key(PublicKeyAVB("test/data/testkey_rsa2048.pem"));
+  device_unlocked_io_result_ = AVB_IO_RESULT_ERROR_OOM;
+
+  AvbSlotVerifyData* slot_data = nullptr;
+  const char* requested_partitions[] = {"boot", nullptr};
+  EXPECT_EQ(AVB_SLOT_VERIFY_RESULT_ERROR_OOM,
+            avb_slot_verify(ops_.avb_ops(),
+                            requested_partitions,
+                            "_a",
+                            AVB_SLOT_VERIFY_FLAGS_NONE,
+                            AVB_HASHTREE_ERROR_MODE_RESTART_AND_INVALIDATE,
+                            &slot_data));
+  EXPECT_EQ(nullptr, slot_data);
+}
+
+TEST_F(AvbSlotVerifyTest, GuidOomIsPropagated) {
+  GenerateVBMetaImage("vbmeta_a.img",
+                      "SHA256_RSA2048",
+                      0,
+                      "test/data/testkey_rsa2048.pem",
+                      "--internal_release_string \"\"");
+  ops_.set_expected_public_key(PublicKeyAVB("test/data/testkey_rsa2048.pem"));
+  guid_io_result_ = AVB_IO_RESULT_ERROR_OOM;
+
+  AvbSlotVerifyData* slot_data = nullptr;
+  const char* requested_partitions[] = {"boot", nullptr};
+  EXPECT_EQ(AVB_SLOT_VERIFY_RESULT_ERROR_OOM,
+            avb_slot_verify(ops_.avb_ops(),
+                            requested_partitions,
+                            "_a",
+                            AVB_SLOT_VERIFY_FLAGS_NONE,
+                            AVB_HASHTREE_ERROR_MODE_RESTART_AND_INVALIDATE,
+                            &slot_data));
+  EXPECT_EQ(nullptr, slot_data);
+}
+
+TEST_F(AvbSlotVerifyTest, MoreThan32LoadedPartitionsReturnsOom) {
+  GenerateVBMetaImage(
+      "vbmeta_a.img",
+      "SHA256_RSA2048",
+      0,
+      "test/data/testkey_rsa2048.pem",
+      android::base::StringPrintf("--flags %d --internal_release_string \"\"",
+                                  AVB_VBMETA_IMAGE_FLAGS_VERIFICATION_DISABLED));
+  ops_.set_expected_public_key(PublicKeyAVB("test/data/testkey_rsa2048.pem"));
+
+  std::vector<std::string> partition_names;
+  std::vector<const char*> requested_partitions;
+  for (size_t n = 0; n < AVB_MAX_NUMBER_OF_LOADED_PARTITIONS + 1; ++n) {
+    partition_names.push_back(android::base::StringPrintf("part%zu", n));
+    GenerateImage(partition_names.back() + "_a.img", 1);
+  }
+  for (const auto& name : partition_names) {
+    requested_partitions.push_back(name.c_str());
+  }
+  requested_partitions.push_back(nullptr);
+
+  AvbSlotVerifyData* slot_data = nullptr;
+  EXPECT_EQ(AVB_SLOT_VERIFY_RESULT_ERROR_OOM,
+            avb_slot_verify(ops_.avb_ops(),
+                            requested_partitions.data(),
+                            "_a",
+                            AVB_SLOT_VERIFY_FLAGS_NONE,
+                            AVB_HASHTREE_ERROR_MODE_RESTART_AND_INVALIDATE,
+                            &slot_data));
+  EXPECT_EQ(nullptr, slot_data);
+  if (slot_data != nullptr) {
+    avb_slot_verify_data_free(slot_data);
+  }
+}
+
+TEST_F(AvbSlotVerifyTest, FooterReadOomIsPropagated) {
+  const size_t partition_size = 1024 * 1024;
+  std::string boot_path = GenerateImage("boot_a.img", 64 * 1024);
+  EXPECT_COMMAND(0,
+                 "./avbtool.py add_hash_footer"
+                 " --image %s"
+                 " --partition_name boot"
+                 " --partition_size %zd"
+                 " --algorithm SHA256_RSA2048"
+                 " --key test/data/testkey_rsa2048.pem"
+                 " --internal_release_string \"\"",
+                 boot_path.c_str(),
+                 partition_size);
+  ops_.set_expected_public_key_for_partition(
+      "boot_a", PublicKeyAVB("test/data/testkey_rsa2048.pem"), 1);
+  footer_read_oom_ = true;
+
+  AvbSlotVerifyData* slot_data = nullptr;
+  const char* requested_partitions[] = {"boot", nullptr};
+  EXPECT_EQ(AVB_SLOT_VERIFY_RESULT_ERROR_OOM,
+            avb_slot_verify(ops_.avb_ops(),
+                            requested_partitions,
+                            "_a",
+                            AVB_SLOT_VERIFY_FLAGS_NO_VBMETA_PARTITION,
+                            AVB_HASHTREE_ERROR_MODE_RESTART_AND_INVALIDATE,
+                            &slot_data));
+  EXPECT_EQ(nullptr, slot_data);
+}
+
+TEST_F(AvbSlotVerifyTest, VbmetaShortReadUsesActualByteCount) {
+  GenerateVBMetaImage("vbmeta_a.img",
+                      "SHA256_RSA2048",
+                      0,
+                      "test/data/testkey_rsa2048.pem",
+                      "--internal_release_string \"\"");
+  ops_.set_expected_public_key(PublicKeyAVB("test/data/testkey_rsa2048.pem"));
+  short_read_vbmeta_ = true;
+
+  AvbSlotVerifyData* slot_data = nullptr;
+  const char* requested_partitions[] = {"boot", nullptr};
+  EXPECT_EQ(AVB_SLOT_VERIFY_RESULT_ERROR_INVALID_METADATA,
+            avb_slot_verify(ops_.avb_ops(),
+                            requested_partitions,
+                            "_a",
+                            AVB_SLOT_VERIFY_FLAGS_NONE,
+                            AVB_HASHTREE_ERROR_MODE_RESTART_AND_INVALIDATE,
+                            &slot_data));
+  EXPECT_EQ(nullptr, slot_data);
+  if (slot_data != nullptr) {
+    avb_slot_verify_data_free(slot_data);
+  }
 }
 
 TEST_F(AvbSlotVerifyTest, VerificationDisabledModifiedPreloadBoot) {
